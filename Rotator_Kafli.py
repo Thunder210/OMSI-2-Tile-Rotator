@@ -8701,5 +8701,668 @@ try:
     RotatorKafliV5App._log_start_message = _v10_quiet_start_message
 except Exception:
     pass
+
+
+# ===== Rotator Kafli 1.1: przesuwanie kafli / mapy =====
+APP_VERSION = '1.1'
+core.APP_VERSION = '1.1'
+
+_v11_old_rotate_point = rotate_point
+_v11_old_inverse_rotate_point = inverse_rotate_point
+_v11_old_rotate_global_point = rotate_global_point
+_v11_previous_bitmap_builder = build_multi_rotated_bitmap_outputs
+_v11_previous_handle_worker_done = getattr(RotatorKafliV5App, '_handle_worker_done', None)
+
+
+def _v11_shift_values(settings) -> Tuple[float, float]:
+    return (float(getattr(settings, 'translate_x', 0.0) or 0.0), float(getattr(settings, 'translate_y', 0.0) or 0.0))
+
+
+def _v11_has_shift(settings) -> bool:
+    dx, dy = _v11_shift_values(settings)
+    return abs(dx) > 1e-9 or abs(dy) > 1e-9
+
+
+def rotate_point(x: float, y: float, settings: RotateSettings) -> Tuple[float, float]:
+    nx, ny = _v11_old_rotate_point(x, y, settings)
+    dx, dy = _v11_shift_values(settings)
+    return (nx + dx, ny + dy)
+
+
+def inverse_rotate_point(global_like_x: float, global_like_y: float, settings: RotateSettings) -> Tuple[float, float]:
+    dx, dy = _v11_shift_values(settings)
+    return _v11_old_inverse_rotate_point(global_like_x - dx, global_like_y - dy, settings)
+
+
+def rotate_global_point(x: float, y: float, settings: core.RotateSettings) -> Tuple[float, float]:
+    nx, ny = _v11_old_rotate_global_point(x, y, settings)
+    dx, dy = _v11_shift_values(settings)
+    return (nx + dx, ny + dy)
+
+
+def inverse_rotate_global_point(x: float, y: float, settings: core.RotateSettings) -> Tuple[float, float]:
+    tx, ty = _v11_shift_values(settings)
+    x -= tx
+    y -= ty
+    angle = math.radians(-core.position_math_angle_deg(settings))
+    cos_a = math.cos(angle)
+    sin_a = math.sin(angle)
+    dx = x - settings.pivot_x
+    dy = y - settings.pivot_y
+    return (settings.pivot_x + dx * cos_a - dy * sin_a, settings.pivot_y + dx * sin_a + dy * cos_a)
+
+
+def _v11_dds_needs_safety(settings: core.RotateSettings) -> bool:
+    return _v11_has_shift(settings) or (abs(float(getattr(settings, 'angle_deg', 0.0))) % 360.0 > 1e-7 and abs(float(getattr(settings, 'angle_deg', 0.0))) % 90.0 > 1e-7)
+
+core.rotate_point = rotate_point
+core.inverse_rotate_point = inverse_rotate_point
+core.dds_needs_resampling_safety = _v11_dds_needs_safety
+
+
+def _v11_scatter_points_for_mask(source_coord: core.TileCoord, mask: core.DDSA8Image, settings: core.RotateSettings, flip_y: bool):
+    if np is None:
+        return None
+    arr = np.frombuffer(mask.pixels, dtype=np.uint8).reshape((mask.height, mask.width))
+    py, px = np.nonzero(arr)
+    if py.size == 0:
+        return None
+    base_vals = arr[py, px]
+    if core.is_non_right_angle(settings.angle_deg) or _v11_has_shift(settings):
+        offsets = ((0.5, 0.5), (0.2, 0.5), (0.8, 0.5), (0.5, 0.2), (0.5, 0.8))
+    else:
+        offsets = ((0.5, 0.5),)
+    px_parts = []
+    py_parts = []
+    val_parts = []
+    for ox, oy in offsets:
+        px_parts.append(px.astype(np.float64) + ox)
+        py_parts.append(py.astype(np.float64) + oy)
+        val_parts.append(base_vals)
+    px_all = np.concatenate(px_parts)
+    py_all = np.concatenate(py_parts)
+    vals = np.concatenate(val_parts)
+    tile_size = float(settings.tile_size)
+    local_x = px_all / float(mask.width) * tile_size
+    if flip_y:
+        local_y = tile_size - py_all / float(mask.height) * tile_size
+    else:
+        local_y = py_all / float(mask.height) * tile_size
+    gx = source_coord.x * tile_size + local_x
+    gy = source_coord.y * tile_size + local_y
+    angle = math.radians(core.position_math_angle_deg(settings))
+    cos_a = math.cos(angle)
+    sin_a = math.sin(angle)
+    dx = gx - settings.pivot_x
+    dy = gy - settings.pivot_y
+    sx, sy = _v11_shift_values(settings)
+    nx = settings.pivot_x + dx * cos_a - dy * sin_a + sx
+    ny = settings.pivot_y + dx * sin_a + dy * cos_a + sy
+    tx = np.floor(nx / tile_size).astype(np.int64)
+    ty = np.floor(ny / tile_size).astype(np.int64)
+    lx = nx - tx * tile_size
+    ly = ny - ty * tile_size
+    return (tx, ty, lx, ly, vals)
+
+try:
+    _v10_scatter_points_for_mask = _v11_scatter_points_for_mask
+    _v74_scatter_points_for_mask = _v11_scatter_points_for_mask
+except Exception:
+    pass
+
+
+def _v11_rotate_regular_images_shift(grouped_images: Dict[Tuple[Path, str, str, str], Dict[core.TileCoord, Path]], output_folder: Path, settings: core.RotateSettings, stats: core.RotationStats, target_lookup: set[core.TileCoord]) -> Dict[Path, bytes]:
+    outputs: Dict[Path, bytes] = {}
+    image_input_count = sum((len(v) for v in grouped_images.values()))
+    if not grouped_images:
+        stats.bitmap_files_written = 0
+        return outputs
+    if core.Image is None:
+        stats.bitmap_files_skipped += image_input_count
+        return outputs
+    save_format_by_ext = {'.bmp': 'BMP', '.png': 'PNG', '.tga': 'TGA', '.jpg': 'JPEG', '.jpeg': 'JPEG'}
+    written = 0
+    for key, per_coord_paths in grouped_images.items():
+        try:
+            images = {coord: core.Image.open(path).convert('RGBA') for coord, path in per_coord_paths.items()}
+            if not images:
+                continue
+            first = next(iter(images.values()))
+            width, height = first.size
+            source_targets = set()
+            for source_coord in images:
+                source_targets.update(rotated_footprint_tile_coords_global(source_coord, settings))
+            group_targets = sorted(source_targets & target_lookup, key=lambda c: (c.x, c.y))
+            for target in group_targets:
+                out = core.Image.new('RGBA', (width, height), (0, 0, 0, 0))
+                px_step = settings.tile_size / width
+                py_step = settings.tile_size / height
+                for py in range(height):
+                    global_y = target.y * settings.tile_size + (settings.tile_size - (py + 0.5) * py_step)
+                    for px in range(width):
+                        global_x = target.x * settings.tile_size + (px + 0.5) * px_step
+                        src_x, src_y = inverse_rotate_global_point(global_x, global_y, settings)
+                        src_tile_x = math.floor(src_x / settings.tile_size)
+                        src_tile_y = math.floor(src_y / settings.tile_size)
+                        img = images.get(core.TileCoord(int(src_tile_x), int(src_tile_y)))
+                        if img is None:
+                            continue
+                        local_x = src_x - src_tile_x * settings.tile_size
+                        local_y = src_y - src_tile_y * settings.tile_size
+                        if -core.EPSILON <= local_x <= settings.tile_size + core.EPSILON and -core.EPSILON <= local_y <= settings.tile_size + core.EPSILON:
+                            src_px = min(max(local_x, 0.0), settings.tile_size) / settings.tile_size * width - 0.5
+                            src_py = (settings.tile_size - min(max(local_y, 0.0), settings.tile_size)) / settings.tile_size * height - 0.5
+                            out.putpixel((px, py), core.sample_image_bilinear(img, src_px, src_py))
+                if out.getbbox():
+                    ext = key[3]
+                    fmt = save_format_by_ext.get(ext, 'PNG')
+                    buffer = BytesIO()
+                    out.save(buffer, format=fmt)
+                    outputs[output_bitmap_path_for_multi_key(output_folder, key, target)] = buffer.getvalue()
+                    written += 1
+        except Exception as exc:
+            stats.bitmap_files_skipped += len(per_coord_paths)
+            stats.warnings.append(f'Nie udało się przesunąć grupy bitmap {key}: {exc}')
+    stats.bitmap_files_written = written
+    return outputs
+
+
+def _v11_build_shift_bitmap_outputs(input_folder: Path, source_paths: Dict[core.TileCoord, Path], selected_coords: Sequence[core.TileCoord], target_coords: Iterable[core.TileCoord], output_folder: Path, settings: core.RotateSettings, stats: core.RotationStats, progress_callback: ProgressCallback=None) -> Dict[Path, bytes]:
+    outputs: Dict[Path, bytes] = {}
+    if not settings.rotate_companion_bitmaps:
+        return outputs
+    grouped_images, image_count = _v73_collect_regular_images_excluding_paint_and_lm(input_folder, source_paths, selected_coords)
+    stats.bitmap_inputs_found = image_count
+    paint_by_layer = _v73_collect_paint_layers(input_folder, selected_coords)
+    stats.terrain_paint_dds_inputs_found = sum((len(v) for v in paint_by_layer.values()))
+    if paint_by_layer:
+        layers = sorted(paint_by_layer)
+        preview = ', '.join((str(x) for x in layers[:30]))
+        if len(layers) > 30:
+            preview += f', ... oraz {len(layers) - 30} kolejnych'
+        stats.terrain_paint_dds_layers_preview = preview
+    if not paint_by_layer:
+        outputs.update(_v11_rotate_regular_images_shift(grouped_images, output_folder, settings, stats, set(target_coords)))
+        return outputs
+    if np is None:
+        stats.warnings.append('NumPy niedostępne — DDS-y zostaną pominięte w trybie przesuwania.')
+        stats.terrain_paint_dds_files_skipped += stats.terrain_paint_dds_inputs_found
+        outputs.update(_v11_rotate_regular_images_shift(grouped_images, output_folder, settings, stats, set(target_coords)))
+        return outputs
+    target_lookup = {(c.x, c.y) for c in target_coords}
+    flip_y = bool(getattr(settings, 'terrain_paint_dds_flip_y', True))
+    tile_size = float(settings.tile_size)
+    dds_written = 0
+    for layer_i, (layer, per_coord_paths) in enumerate(sorted(paint_by_layer.items()), start=1):
+        progress_tick(progress_callback, f'DDS przesuwanie: warstwa {layer}: odczyt źródeł', layer_i, len(paint_by_layer), every=1)
+        masks: Dict[core.TileCoord, core.DDSA8Image] = {}
+        for coord, path in sorted(per_coord_paths.items(), key=lambda item: (item[0].x, item[0].y)):
+            try:
+                img = core.read_dds_a8(path)
+                if any(img.pixels):
+                    masks[coord] = img
+            except Exception as exc:
+                stats.terrain_paint_dds_files_skipped += 1
+                stats.warnings.append(f'DDS: pominięto {path.name}, błąd odczytu: {exc}')
+        if not masks:
+            continue
+        target_sizes: Dict[core.TileCoord, Tuple[int, int]] = {}
+        target_template: Dict[core.TileCoord, core.DDSA8Image] = {}
+        scattered_cache = {}
+        for source_coord, mask in masks.items():
+            scatter = _v11_scatter_points_for_mask(source_coord, mask, settings, flip_y)
+            if scatter is None:
+                continue
+            tx, ty, lx, ly, vals = scatter
+            valid = np.array([(int(x), int(y)) in target_lookup for x, y in zip(tx, ty)], dtype=bool)
+            if not bool(valid.any()):
+                continue
+            txv = tx[valid]
+            tyv = ty[valid]
+            scattered_cache[source_coord] = (txv, tyv, lx[valid], ly[valid], vals[valid])
+            for pair in set(zip(txv.tolist(), tyv.tolist())):
+                target = core.TileCoord(int(pair[0]), int(pair[1]))
+                old = target_sizes.get(target)
+                if old is None or mask.width * mask.height > old[0] * old[1]:
+                    target_sizes[target] = (mask.width, mask.height)
+                    target_template[target] = mask
+        if not target_sizes:
+            continue
+        arrays = {target: np.zeros((h, w), dtype=np.uint8) for target, (w, h) in target_sizes.items()}
+        for si, (source_coord, data) in enumerate(scattered_cache.items(), start=1):
+            progress_tick(progress_callback, f'DDS przesuwanie: warstwa {layer}: {source_coord.filename()}', si, len(scattered_cache), every=max(1, len(scattered_cache) // 100))
+            tx, ty, lx, ly, vals = data
+            for pair in set(zip(tx.tolist(), ty.tolist())):
+                target = core.TileCoord(int(pair[0]), int(pair[1]))
+                arr = arrays.get(target)
+                if arr is None:
+                    continue
+                h, w = arr.shape
+                sel = (tx == target.x) & (ty == target.y)
+                if not bool(sel.any()):
+                    continue
+                px = np.floor(np.clip(lx[sel], 0.0, tile_size - 1e-09) / tile_size * w).astype(np.int64)
+                if flip_y:
+                    py = np.floor((tile_size - np.clip(ly[sel], 1e-09, tile_size)) / tile_size * h).astype(np.int64)
+                else:
+                    py = np.floor(np.clip(ly[sel], 0.0, tile_size - 1e-09) / tile_size * h).astype(np.int64)
+                px = np.clip(px, 0, w - 1)
+                py = np.clip(py, 0, h - 1)
+                np.maximum.at(arr, (py, px), vals[sel])
+        if getattr(settings, 'terrain_paint_dds_close_gaps', True):
+            try:
+                _final_strengthen_dds_seams(arrays, flip_y)
+            except Exception:
+                pass
+        for target, arr in arrays.items():
+            if not bool(arr.any()):
+                continue
+            pixels = arr.tobytes()
+            if getattr(settings, 'terrain_paint_dds_binary_output', True):
+                pixels = core.binarize_dds_a8_mask(pixels)
+            if getattr(settings, 'terrain_paint_dds_close_tiny_gaps', True):
+                pixels = _np_close_tiny_gaps(pixels, arr.shape[1], arr.shape[0]) if np is not None else core.close_tiny_dds_mask_gaps(pixels, arr.shape[1], arr.shape[0])
+            if not any(pixels):
+                continue
+            rel_parent = Path('texture') / 'map'
+            key = (rel_parent, 'mapname', f'.{layer}.dds', '.dds')
+            outputs[output_bitmap_path_for_multi_key(output_folder, key, target)] = core.dds_a8_to_bytes_with_size(target_template[target], arr.shape[1], arr.shape[0], pixels)
+            dds_written += 1
+    stats.terrain_paint_dds_files_written = dds_written
+    outputs.update(_v11_rotate_regular_images_shift(grouped_images, output_folder, settings, stats, set(target_coords)))
+    return outputs
+
+
+def _v11_build_multi_rotated_bitmap_outputs(input_folder: Path, source_paths: Dict[core.TileCoord, Path], selected_coords: Sequence[core.TileCoord], target_coords: Iterable[core.TileCoord], output_folder: Path, settings: core.RotateSettings, stats: core.RotationStats, progress_callback: ProgressCallback=None) -> Dict[Path, bytes]:
+    if _v11_has_shift(settings):
+        outputs = _v11_build_shift_bitmap_outputs(input_folder, source_paths, selected_coords, target_coords, output_folder, settings, stats, progress_callback)
+        try:
+            outputs = _v10_repair_dds_seams(outputs, output_folder, target_coords, settings)
+        except Exception:
+            pass
+        stats.warnings = [w for w in stats.warnings if not str(w).startswith('DDS v')]
+        stats.terrain_paint_dds_files_written = sum((1 for path in outputs if Path(path).suffix.lower() == '.dds'))
+        return outputs
+    return _v11_previous_bitmap_builder(input_folder, source_paths, selected_coords, target_coords, output_folder, settings, stats, progress_callback)
+
+build_multi_rotated_bitmap_outputs = _v11_build_multi_rotated_bitmap_outputs
+
+
+def _v11_tag_number(text: str) -> str:
+    try:
+        value = float(str(text).strip().replace(',', '.'))
+        if abs(value) < 1e-9:
+            return '0'
+        out = f'{value:g}'
+    except Exception:
+        out = str(text).strip() or '0'
+    return out.replace('-', 'minus').replace('+', 'plus').replace('.', 'p').replace(',', 'p')
+
+
+class RotatorKafliV11App(RotatorKafliV5App):
+
+    def _ensure_shift_vars(self) -> None:
+        if hasattr(self, 'shift_dx_var'):
+            return
+        self.shift_multi_mode_var = tk.BooleanVar(value=True)
+        self.shift_input_folder_var = tk.StringVar()
+        self.shift_tile_selection_var = tk.StringVar(value='')
+        self.shift_input_var = tk.StringVar()
+        self.shift_output_folder_var = tk.StringVar()
+        self.shift_dx_var = tk.StringVar(value='0')
+        self.shift_dy_var = tk.StringVar(value='0')
+        self.shift_tile_size_var = tk.StringVar(value=f'{core.DEFAULT_TILE_SIZE:g}')
+        self.shift_precision_var = tk.StringVar(value=str(core.DEFAULT_PRECISION))
+        self.shift_rotate_objects_var = tk.BooleanVar(value=True)
+        self.shift_rotate_splines_var = tk.BooleanVar(value=True)
+        self.shift_move_attachments_var = tk.BooleanVar(value=True)
+        self.shift_move_repeaters_var = tk.BooleanVar(value=True)
+        self.shift_move_attachobj_var = tk.BooleanVar(value=True)
+        self.shift_rotate_terrain_var = tk.BooleanVar(value=True)
+        self.shift_rotate_bitmaps_var = tk.BooleanVar(value=True)
+        self.shift_generate_rdy_var = tk.BooleanVar(value=True)
+        self.shift_copy_map_resources_var = tk.BooleanVar(value=True)
+        self.shift_generate_prt_var = tk.BooleanVar(value=True)
+        self.shift_overwrite_var = tk.BooleanVar(value=False)
+        self.shift_backup_var = tk.BooleanVar(value=True)
+        self.shift_terrain_height_bias_var = tk.StringVar(value=f'{core.DEFAULT_TERRAIN_HEIGHT_BIAS:g}')
+        self.shift_flat_fallback_var = tk.BooleanVar(value=False)
+        self.shift_dds_flip_y_var = tk.BooleanVar(value=True)
+        self.shift_dds_close_gaps_var = tk.BooleanVar(value=True)
+
+    def _build_ui(self) -> None:
+        self._ensure_terrain_paint_option_vars()
+        self._ensure_shift_vars()
+        self._apply_dark_theme()
+        c = self.colors
+        root = ttk.Frame(self, style='Root.TFrame', padding=(14, 12, 14, 12))
+        root.pack(fill=tk.BOTH, expand=True)
+        root.columnconfigure(0, weight=1)
+        root.rowconfigure(1, weight=1)
+        header = ttk.Frame(root, style='Root.TFrame')
+        header.grid(row=0, column=0, sticky='ew', pady=(0, 10))
+        header.columnconfigure(0, weight=1)
+        title_box = ttk.Frame(header, style='Root.TFrame')
+        title_box.grid(row=0, column=0, sticky='w')
+        ttk.Label(title_box, text=core.APP_NAME, style='Title.TLabel').pack(side=tk.LEFT)
+        ttk.Label(title_box, text='1.1', style='Pill.TLabel').pack(side=tk.LEFT, padx=(12, 0), pady=(6, 0))
+        ttk.Label(header, text='Obracanie i przesuwanie map OMSI 2 z obiektami, splinami, terenem, DDS, entry pointami i station linkami.', style='Subtitle.TLabel').grid(row=1, column=0, sticky='w', pady=(2, 0))
+        main = ttk.Frame(root, style='Root.TFrame')
+        main.grid(row=1, column=0, sticky='nsew')
+        main.columnconfigure(0, weight=0, minsize=530)
+        main.columnconfigure(1, weight=1)
+        main.rowconfigure(0, weight=1)
+        controls = ttk.Frame(main, style='Panel.TFrame', padding=(10, 10))
+        controls.grid(row=0, column=0, sticky='nsew', padx=(0, 12))
+        controls.rowconfigure(0, weight=1)
+        controls.columnconfigure(0, weight=1)
+        self.main_mode_notebook = ttk.Notebook(controls, style='Dark.TNotebook')
+        self.main_mode_notebook.grid(row=0, column=0, sticky='nsew')
+        rotator_page = ttk.Frame(self.main_mode_notebook, style='Panel.TFrame', padding=(0, 0))
+        shift_page = ttk.Frame(self.main_mode_notebook, style='Panel.TFrame', padding=(0, 0))
+        self.main_mode_notebook.add(rotator_page, text='Rotator')
+        self.main_mode_notebook.add(shift_page, text='Przesuwanie')
+        rotator_page.columnconfigure(0, weight=1)
+        rotator_page.rowconfigure(0, weight=1)
+        notebook = ttk.Notebook(rotator_page, style='Dark.TNotebook')
+        notebook.grid(row=0, column=0, sticky='nsew')
+        files_tab = ttk.Frame(notebook, style='Panel.TFrame', padding=(10, 10))
+        rotate_tab = ttk.Frame(notebook, style='Panel.TFrame', padding=(10, 10))
+        terrain_tab = ttk.Frame(notebook, style='Panel.TFrame', padding=(10, 10))
+        advanced_tab = ttk.Frame(notebook, style='Panel.TFrame', padding=(10, 10))
+        for tab in (files_tab, rotate_tab, terrain_tab, advanced_tab):
+            tab.columnconfigure(0, weight=1)
+        notebook.add(files_tab, text='Pliki')
+        notebook.add(rotate_tab, text='Obrót')
+        notebook.add(terrain_tab, text='Teren')
+        notebook.add(advanced_tab, text='Zapis')
+        self._build_files_tab(files_tab)
+        self._build_rotate_tab(rotate_tab)
+        self._build_terrain_tab(terrain_tab)
+        self._build_advanced_tab(advanced_tab)
+        self._build_shift_page(shift_page)
+        report_panel = ttk.Frame(main, style='Panel.TFrame', padding=(10, 10))
+        report_panel.grid(row=0, column=1, sticky='nsew')
+        report_panel.columnconfigure(0, weight=1)
+        report_panel.rowconfigure(0, weight=1)
+        log_frame = ttk.LabelFrame(report_panel, text='Komunikaty', style='Card.TLabelframe', padding=(8, 8))
+        log_frame.grid(row=0, column=0, sticky='nsew')
+        log_frame.columnconfigure(0, weight=1)
+        log_frame.rowconfigure(0, weight=1)
+        self.log = scrolledtext.ScrolledText(log_frame, wrap=tk.WORD, height=20, font=('Consolas', 10), bg=c['log_bg'], fg=c['fg'], insertbackground=c['fg'], selectbackground=c['selection'], selectforeground=c['fg'], relief=tk.FLAT, borderwidth=0, padx=10, pady=10)
+        self.log.grid(row=0, column=0, sticky='nsew')
+        action_bar = ttk.Frame(report_panel, style='Panel.TFrame')
+        action_bar.grid(row=1, column=0, sticky='ew', pady=(10, 0))
+        for i in range(5):
+            action_bar.columnconfigure(i, weight=1 if i in (0, 1) else 0)
+        ttk.Button(action_bar, text='Sprawdź przed zapisem', command=self.preview_active, style='TButton').grid(row=0, column=0, sticky='ew', padx=(0, 8))
+        ttk.Button(action_bar, text='Start', command=self.save_active, style='Accent.TButton').grid(row=0, column=1, sticky='ew', padx=(0, 8))
+        ttk.Button(action_bar, text='Wyczyść', command=self.clear_log, style='Ghost.TButton').grid(row=0, column=2, sticky='ew', padx=(0, 8))
+        ttk.Button(action_bar, text='Zamknij', command=self.destroy, style='Danger.TButton').grid(row=0, column=3, sticky='ew')
+        self.on_use_center_changed()
+
+    def _build_shift_page(self, parent: ttk.Frame) -> None:
+        parent.columnconfigure(0, weight=1)
+        parent.rowconfigure(0, weight=1)
+        shift_tabs = ttk.Notebook(parent, style='Dark.TNotebook')
+        shift_tabs.grid(row=0, column=0, sticky='nsew')
+        files_tab = ttk.Frame(shift_tabs, style='Panel.TFrame', padding=(10, 10))
+        move_tab = ttk.Frame(shift_tabs, style='Panel.TFrame', padding=(10, 10))
+        content_tab = ttk.Frame(shift_tabs, style='Panel.TFrame', padding=(10, 10))
+        terrain_tab = ttk.Frame(shift_tabs, style='Panel.TFrame', padding=(10, 10))
+        save_tab = ttk.Frame(shift_tabs, style='Panel.TFrame', padding=(10, 10))
+        for tab in (files_tab, move_tab, content_tab, terrain_tab, save_tab):
+            tab.columnconfigure(0, weight=1)
+        shift_tabs.add(files_tab, text='Pliki')
+        shift_tabs.add(move_tab, text='Przesunięcie')
+        shift_tabs.add(content_tab, text='Zawartość')
+        shift_tabs.add(terrain_tab, text='Teren / DDS')
+        shift_tabs.add(save_tab, text='Zapis')
+        mode = self._card(files_tab, 'Co przesuwać')
+        mode.grid(row=0, column=0, sticky='ew', pady=(0, 10))
+        self._check(mode, 'Przesuń całą mapę lub wiele kafli naraz', self.shift_multi_mode_var, row=0, column=0, columnspan=3)
+        ttk.Label(mode, text='Zostaw listę kafli pustą, żeby przesunąć całą aktywną mapę z global.cfg. Wpisz kafle tylko dla fragmentu.', style='CardMuted.TLabel', wraplength=470).grid(row=1, column=0, columnspan=3, sticky='w', pady=(4, 6))
+        self._path_row(mode, 2, 'Folder mapy OMSI', self.shift_input_folder_var, 'Folder', self.choose_shift_input_folder)
+        ttk.Label(mode, text='Lista kafli', style='Card.TLabel').grid(row=3, column=0, sticky='w', padx=(0, 8), pady=5)
+        ttk.Entry(mode, textvariable=self.shift_tile_selection_var, style='Dark.TEntry').grid(row=3, column=1, sticky='ew', pady=5)
+        self._path_row(mode, 4, 'Pojedynczy kafel .map', self.shift_input_var, 'Wybierz', self.choose_shift_input_file)
+        ttk.Label(mode, text='Tryb folderu jest do całej mapy albo kilku kafli. Pojedynczy plik .map wybieraj tylko do szybkiego testu jednego kafla.', style='CardMuted.TLabel', wraplength=470).grid(row=5, column=0, columnspan=3, sticky='w', pady=(4, 0))
+        files = self._card(files_tab, 'Wynik')
+        files.grid(row=1, column=0, sticky='ew', pady=(0, 10))
+        self._path_row(files, 0, 'Nowy folder wyniku', self.shift_output_folder_var, 'Folder', self.choose_shift_output_folder)
+        ttk.Button(files, text='Zaproponuj folder', command=self.auto_shift_output_folder, style='Accent.TButton').grid(row=1, column=1, sticky='w', pady=(7, 2))
+        ttk.Label(files, text='Najbezpieczniej zapisuj wynik do nowego pustego folderu obok oryginalnej mapy.', style='CardMuted.TLabel', wraplength=470).grid(row=2, column=0, columnspan=3, sticky='w', pady=(6, 0))
+        move = self._card(move_tab, 'Przesunięcie')
+        move.grid(row=0, column=0, sticky='ew', pady=(0, 10))
+        for col in range(2):
+            move.columnconfigure(col, weight=1)
+        self._number_field(move, 0, 0, 'Przesuń X', self.shift_dx_var, suffix='m')
+        self._number_field(move, 0, 1, 'Przesuń Y', self.shift_dy_var, suffix='m')
+        self._number_field(move, 1, 0, 'Rozmiar kafla', self.shift_tile_size_var, suffix='m')
+        self._number_field(move, 1, 1, 'Cyfry po przecinku', self.shift_precision_var)
+        ttk.Label(move, text='X dodatni przesuwa w prawo. Y dodatni przesuwa w górę układu mapy. Możesz wpisać też wartości ujemne, np. -46 oraz -86.', style='CardMuted.TLabel', wraplength=470).grid(row=2, column=0, columnspan=2, sticky='w', pady=(6, 0))
+        examples = self._card(move_tab, 'Szybka podpowiedź')
+        examples.grid(row=1, column=0, sticky='ew', pady=(0, 10))
+        ttk.Label(examples, text='Program nie obraca kierunku obiektów ani splinów w tym trybie. Zmienia tylko pozycję, a gdy element wyjdzie poza kafel, przenosi go do właściwego tile_X_Y.map.', style='CardMuted.TLabel', wraplength=470).grid(row=0, column=0, sticky='w')
+        content = self._card(content_tab, 'Co przenieść razem z mapą')
+        content.grid(row=0, column=0, sticky='ew', pady=(0, 10))
+        content.columnconfigure(0, weight=1)
+        content.columnconfigure(1, weight=1)
+        self._check(content, '[object]', self.shift_rotate_objects_var, row=0, column=0)
+        self._check(content, '[spline] / [spline_h]', self.shift_rotate_splines_var, row=0, column=1)
+        self._check(content, '[splineAttachement] razem ze splinem rodzicem', self.shift_move_attachments_var, row=1, column=0, columnspan=2)
+        self._check(content, '[splineAttachement_repeater] z przeliczeniem indeksów splinów', self.shift_move_repeaters_var, row=2, column=0, columnspan=2)
+        self._check(content, '[attachObj] razem z obiektem rodzicem', self.shift_move_attachobj_var, row=3, column=0, columnspan=2)
+        ttk.Label(content, text='Zostaw te opcje włączone, jeśli chcesz przesunąć mapę tak, żeby nic nie zostało w starym miejscu.', style='CardMuted.TLabel', wraplength=470).grid(row=4, column=0, columnspan=2, sticky='w', pady=(8, 0))
+        terrain = self._card(terrain_tab, 'Teren')
+        terrain.grid(row=0, column=0, sticky='ew', pady=(0, 10))
+        terrain.columnconfigure(0, weight=1)
+        terrain.columnconfigure(1, weight=1)
+        self._check(terrain, 'Przenieś wysokość terenu .terrain', self.shift_rotate_terrain_var, row=0, column=0, columnspan=2)
+        self._check(terrain, 'Utwórz cache terenu .terrain_0.rdy', self.shift_generate_rdy_var, row=1, column=0, columnspan=2)
+        self._check(terrain, 'Awaryjnie pozwól utworzyć płaski teren, gdy brakuje .terrain', self.shift_flat_fallback_var, row=2, column=0, columnspan=2)
+        self._number_field(terrain, 3, 0, 'Korekta wysokości terenu', self.shift_terrain_height_bias_var, suffix='m')
+        ttk.Label(terrain, text='Korekta wysokości zwykle może zostać bez zmian. Pomaga, gdy teren minimalnie przecina spliny albo obiekty.', style='CardMuted.TLabel', wraplength=470).grid(row=4, column=0, columnspan=2, sticky='w', pady=(6, 0))
+        dds = self._card(terrain_tab, 'Malowanie terenu i obrazy')
+        dds.grid(row=1, column=0, sticky='ew', pady=(0, 10))
+        dds.columnconfigure(0, weight=1)
+        self._check(dds, 'Przenieś malowanie terenu DDS i obrazki texture/map', self.shift_rotate_bitmaps_var, row=0, column=0, columnspan=2)
+        self._check(dds, 'Napraw cienkie przerwy DDS po przesunięciu', self.shift_dds_close_gaps_var, row=1, column=0, columnspan=2)
+        self._check(dds, 'Odwróć oś Y masek DDS — zmieniaj tylko gdy farba jest odbita', self.shift_dds_flip_y_var, row=2, column=0, columnspan=2)
+        ttk.Label(dds, text='Dla normalnych map OMSI zostaw DDS i naprawianie przerw włączone. Odwracanie osi Y ruszaj tylko, jeśli wynik wyraźnie jest odbity.', style='CardMuted.TLabel', wraplength=470).grid(row=3, column=0, columnspan=2, sticky='w', pady=(6, 0))
+        save = self._card(save_tab, 'Zapis')
+        save.grid(row=0, column=0, sticky='ew', pady=(0, 10))
+        self._check(save, 'Skopiuj całą mapę do folderu wyniku', self.shift_copy_map_resources_var, row=0, column=0, columnspan=2)
+        self._check(save, 'Utwórz pliki .prt dla edytora OMSI', self.shift_generate_prt_var, row=1, column=0, columnspan=2)
+        self._check(save, 'Pozwól nadpisać pliki w folderze wyniku', self.shift_overwrite_var, row=2, column=0, columnspan=2)
+        self._check(save, 'Zrób kopię .bak przed nadpisaniem', self.shift_backup_var, row=3, column=0, columnspan=2)
+        ttk.Label(save, text='Najbezpieczniej zapisywać do nowego pustego folderu. Przy całej mapie nie mieszaj starego folderu mapy z wynikiem.', style='CardMuted.TLabel', wraplength=470).grid(row=4, column=0, columnspan=2, sticky='w', pady=(6, 0))
+        note = self._card(save_tab, 'Po przesunięciu całej mapy')
+        note.grid(row=1, column=0, sticky='ew', pady=(0, 10))
+        ttk.Label(note, text='Zamknij OMSI i edytor. Stary folder mapy przenieś jako kopię zapasową albo usuń, a potem wstaw cały folder wynikowy do OMSI 2/maps. Nie mieszaj starej mapy z nową, bo stare maski DDS mogą zostać w losowych miejscach.', style='CardMuted.TLabel', wraplength=470).grid(row=0, column=0, sticky='w')
+
+    def _wire_events(self) -> None:
+        super()._wire_events()
+        self.shift_dx_var.trace_add('write', lambda *_: self.auto_shift_output_folder(only_if_possible=True, only_if_autogenerated=True))
+        self.shift_dy_var.trace_add('write', lambda *_: self.auto_shift_output_folder(only_if_possible=True, only_if_autogenerated=True))
+
+    def _active_page_name(self) -> str:
+        try:
+            return self.main_mode_notebook.tab(self.main_mode_notebook.select(), 'text')
+        except Exception:
+            return 'Rotator'
+
+    def preview_active(self) -> None:
+        if self._active_page_name() == 'Przesuwanie':
+            self.shift_preview()
+        else:
+            self.preview()
+
+    def save_active(self) -> None:
+        if self._active_page_name() == 'Przesuwanie':
+            self.shift_save()
+        else:
+            self.save()
+
+    def choose_shift_input_folder(self) -> None:
+        path = filedialog.askdirectory(title='Wybierz folder mapy z plikami tile_X_Y.map')
+        if path:
+            self.shift_input_folder_var.set(path)
+            self.auto_shift_output_folder(only_if_possible=True)
+
+    def choose_shift_input_file(self) -> None:
+        path = filedialog.askopenfilename(title='Wybierz plik tile_X_Y.map', filetypes=(('OMSI map tile', '*.map'), ('Wszystkie pliki', '*.*')))
+        if path:
+            self.shift_input_var.set(path)
+            if not self.shift_input_folder_var.get().strip():
+                self.shift_input_folder_var.set(str(Path(path).parent))
+            self.auto_shift_output_folder(only_if_possible=True)
+
+    def choose_shift_output_folder(self) -> None:
+        initial_dir = self.shift_input_folder_var.get().strip() or None
+        path = filedialog.askdirectory(title='Wybierz folder wynikowy', initialdir=initial_dir)
+        if path:
+            self.shift_output_folder_var.set(path)
+
+    def auto_shift_output_folder(self, only_if_possible: bool=False, only_if_autogenerated: bool=False) -> None:
+        base_text = self.shift_input_folder_var.get().strip() if self.shift_multi_mode_var.get() else self.shift_input_var.get().strip()
+        if not base_text:
+            return
+        base_path = Path(base_text)
+        root = base_path if base_path.is_dir() else base_path.parent
+        name = root.name if root.is_dir() else base_path.stem
+        dx = _v11_tag_number(self.shift_dx_var.get())
+        dy = _v11_tag_number(self.shift_dy_var.get())
+        suggested = root.with_name(f'{name}_shifted_x{dx}_y{dy}')
+        if only_if_autogenerated:
+            current = self.shift_output_folder_var.get().strip()
+            if current:
+                cur = Path(current)
+                if cur.parent != root.parent or not cur.name.startswith(f'{name}_shifted_'):
+                    return
+        self.shift_output_folder_var.set(str(suggested))
+
+    def build_shift_settings_from_gui(self) -> core.RotateSettings:
+        dx = parse_float_from_gui(self.shift_dx_var.get(), 'Przesuń X')
+        dy = parse_float_from_gui(self.shift_dy_var.get(), 'Przesuń Y')
+        tile_size = parse_float_from_gui(self.shift_tile_size_var.get(), 'Rozmiar kafla')
+        if tile_size <= 0:
+            raise ValueError('Rozmiar kafla musi być dodatni.')
+        precision = parse_int_from_gui(self.shift_precision_var.get(), 'Cyfry po przecinku', 0, 12)
+        height_bias = parse_float_from_gui(self.shift_terrain_height_bias_var.get(), 'Korekta wysokości terenu')
+        settings = core.RotateSettings(angle_deg=0.0, tile_size=tile_size, pivot_x=0.0, pivot_y=0.0, precision=precision, rotate_objects=self.shift_rotate_objects_var.get(), rotate_splines=self.shift_rotate_splines_var.get(), move_spline_attachments=self.shift_move_attachments_var.get(), move_spline_attachment_repeaters=self.shift_move_repeaters_var.get(), move_attached_objects=self.shift_move_attachobj_var.get(), positive_angle_is_omsi_clockwise=True, use_source_neighbor_templates=False, use_blank_template=True, use_minimal_blank_when_needed=True, clean_template_movable_blocks=True, create_footprint_tiles=True, rotate_terrain=self.shift_rotate_terrain_var.get(), terrain_use_all_source_tiles=True, terrain_source_path=None, terrain_default_height=core.DEFAULT_TERRAIN_DEFAULT_HEIGHT, terrain_height_bias=height_bias, allow_flat_terrain_fallback=self.shift_flat_fallback_var.get(), generate_terrain_rdy=self.shift_generate_rdy_var.get(), rotate_companion_bitmaps=self.shift_rotate_bitmaps_var.get(), terrain_paint_dds_flip_y=self.shift_dds_flip_y_var.get(), terrain_paint_dds_fast_scatter=False, terrain_paint_dds_strict_mosaic=True, terrain_paint_dds_close_gaps=self.shift_dds_close_gaps_var.get(), terrain_paint_dds_conservative_sampling=True, terrain_paint_dds_close_tiny_gaps=self.shift_dds_close_gaps_var.get(), terrain_paint_dds_forward_splat=False, terrain_paint_dds_binary_output=True, terrain_anti_spike_filter=True)
+        settings.translate_x = dx
+        settings.translate_y = dy
+        settings.transform_mode = 'shift'
+        return settings
+
+    def _collect_shift_job_snapshot(self) -> dict:
+        settings = self.build_shift_settings_from_gui()
+        output_text = self.shift_output_folder_var.get().strip()
+        if not output_text:
+            raise ValueError('Nie wybrano folderu wynikowego.')
+        output_folder = Path(output_text)
+        if self.shift_multi_mode_var.get():
+            folder_text = self.shift_input_folder_var.get().strip()
+            if not folder_text:
+                raise ValueError('Nie wybrano folderu mapy do przesunięcia.')
+            input_folder = Path(folder_text)
+            if not input_folder.exists() or not input_folder.is_dir():
+                raise ValueError(f'Folder mapy nie istnieje albo nie jest folderem:\n{input_folder}')
+            available, selected, warnings, used_global_default = choose_multi_available_and_selected(input_folder, self.shift_tile_selection_var.get())
+            return {'mode': 'multi', 'settings': settings, 'input_folder': input_folder, 'selected': selected, 'available': list(available), 'used_global_default': used_global_default, 'selection_warnings': warnings, 'output_folder': output_folder, 'template_path': None, 'copy_map_resources': self.shift_copy_map_resources_var.get(), 'generate_prt': self.shift_generate_prt_var.get()}
+        input_text = self.shift_input_var.get().strip()
+        if not input_text:
+            raise ValueError('Nie wybrano pojedynczego pliku tile_X_Y.map.')
+        input_path = Path(input_text)
+        if not input_path.exists() or not input_path.is_file():
+            raise ValueError(f'Plik wejściowy nie istnieje:\n{input_path}')
+        coord = core.parse_tile_coord_from_name(input_path)
+        input_folder = input_path.parent
+        return {'mode': 'single', 'settings': settings, 'input_folder': input_folder, 'selected': [coord], 'available': [coord], 'used_global_default': False, 'selection_warnings': [], 'output_folder': output_folder, 'template_path': None, 'copy_map_resources': self.shift_copy_map_resources_var.get(), 'generate_prt': self.shift_generate_prt_var.get()}
+
+    def _build_shift_plan_from_snapshot(self, snapshot: dict, progress_callback: ProgressCallback) -> Tuple[core.RotationPlan, core.RotateSettings]:
+        settings = snapshot['settings']
+        dx, dy = _v11_shift_values(settings)
+        emit_progress(progress_callback, f'Buduję plan przesunięcia X={dx:g} m, Y={dy:g} m...', None, None)
+        plan = build_multi_rotation_plan(snapshot['input_folder'], snapshot['selected'], snapshot['output_folder'], settings, snapshot.get('template_path'), progress_callback=progress_callback)
+        plan.source_map_folder = snapshot['input_folder']
+        plan.copy_map_resources = snapshot['copy_map_resources']
+        used_global_default = bool(snapshot.get('used_global_default', False))
+        plan.multi_available_coords = list(sorted(snapshot['selected'] if used_global_default else snapshot.get('available', snapshot['selected']), key=lambda c: (c.x, c.y)))
+        plan.multi_rotates_all_available_tiles = used_global_default or set(snapshot['selected']) == set(snapshot.get('available', snapshot['selected']))
+        plan.multi_used_global_cfg_default = used_global_default
+        plan.transform_mode = 'shift'
+        plan.shift_dx = dx
+        plan.shift_dy = dy
+        for warning in snapshot.get('selection_warnings', []):
+            plan.stats.warnings.append(warning)
+        prepare_plan_for_editor_loading(plan, settings, snapshot['input_folder'], create_prt=snapshot['generate_prt'])
+        return (plan, settings)
+
+    def _shift_report(self, plan: core.RotationPlan, settings: core.RotateSettings, saved: bool=False, backups: Optional[Sequence[Path]]=None) -> str:
+        base = build_multi_report(plan, settings, saved=saved, backups=backups)
+        dx, dy = _v11_shift_values(settings)
+        header = ['=== PRZESUWANIE MAPY / KAFLI ===', f'Przesunięcie X: {dx:g} m', f'Przesunięcie Y: {dy:g} m', 'Rotacje obiektów i splinów pozostają bez zmian; zmieniają się tylko pozycje oraz numery tile-i.', '']
+        return '\n'.join(header) + base
+
+    def shift_preview(self) -> None:
+        try:
+            snapshot = self._collect_shift_job_snapshot()
+        except Exception as exc:
+            self.show_error('Nie udało się przygotować przesunięcia', exc)
+            return
+        def worker(progress_callback: ProgressCallback):
+            plan, settings = self._build_shift_plan_from_snapshot(snapshot, progress_callback)
+            return ('preview', self._shift_report(plan, settings, saved=False))
+        self._run_in_worker('Analiza przesunięcia', worker)
+
+    def shift_save(self) -> None:
+        try:
+            snapshot = self._collect_shift_job_snapshot()
+        except Exception as exc:
+            self.show_error('Nie udało się przygotować przesunięcia', exc)
+            return
+        overwrite = self.shift_overwrite_var.get()
+        backup_existing = self.shift_backup_var.get()
+        def worker(progress_callback: ProgressCallback):
+            plan, settings = self._build_shift_plan_from_snapshot(snapshot, progress_callback)
+            support_backups: List[Path] = []
+            if getattr(plan, 'is_multi_tile_plan', False) and getattr(plan, 'copy_map_resources', False):
+                emit_progress(progress_callback, 'Kopiuję pełny folder mapy do folderu wynikowego...', None, None)
+                _copied, _skipped, support_backups = copy_map_support_files_for_multi_plan(plan, overwrite_existing=overwrite, stats=plan.stats, progress_callback=progress_callback)
+                backups = self._save_rotation_plan_with_progress(plan, overwrite_existing=True, backup_existing=False, progress_callback=progress_callback)
+            else:
+                backups = self._save_rotation_plan_with_progress(plan, overwrite_existing=overwrite, backup_existing=backup_existing, progress_callback=progress_callback)
+            emit_progress(progress_callback, 'Aktualizuję global.cfg i pliki .prt...', None, None)
+            update_global_cfg_for_multi_plan(plan)
+            if getattr(plan, 'create_prt_files', False):
+                write_prt_files_for_output_maps(plan)
+            backups = list(support_backups) + list(backups)
+            return ('save', self._shift_report(plan, settings, saved=True, backups=backups), plan.output_folder, len(plan.output_files))
+        self._run_in_worker('Przesunięcie i zapis', worker)
+
+    def _handle_worker_done(self, result, elapsed: float) -> None:
+        kind = result[0]
+        if kind == 'preview':
+            _kind, report = result
+            self.write_log(report + '\n')
+            self.write_log(f'Analiza zakończona w {elapsed:.1f}s.\n')
+        elif kind == 'save':
+            _kind, report, output_folder, file_count = result
+            self.write_log(report + '\n')
+            self.write_log(f'Zapis zakończony w {elapsed:.1f}s.\n')
+            messagebox.showinfo('Gotowe', f'Zapisano {file_count} plików tile w folderze:\n{output_folder}\n\nJeżeli przetwarzałeś całą mapę, zamknij OMSI i edytor, usuń starą wersję tej mapy z folderu OMSI 2\\maps albo przenieś ją jako kopię zapasową, a dopiero potem wstaw tam cały folder wynikowy. Nie mieszaj starego folderu z nowym, bo stare maski malowania terenu mogą zostać w losowych miejscach.')
+
+    def _log_start_message(self) -> None:
+        self.write_log('Rotator Kafli 1.1 — gotowy. Wybierz Rotator albo Przesuwanie.\n')
+
+
+def main() -> int:
+    prepare_windows_app_identity()
+    app = RotatorKafliV11App()
+    app.mainloop()
+    return 0
+
 if __name__ == '__main__':
     raise SystemExit(main())
